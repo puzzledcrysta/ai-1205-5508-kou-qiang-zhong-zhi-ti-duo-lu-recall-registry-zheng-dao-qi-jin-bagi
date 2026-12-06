@@ -19,8 +19,15 @@ def filter_and_debias_implants(
     catalog: dict[str, ImplantSkuSpec],
     cert_epoch: CertEpochSnapshot | None,
     policy: DentalPolicySettings,
+    reserve_fixture_id: str | None = None,
+    pause: bool = False,
 ) -> tuple[list[CompliantImplantChoice], list[str], dict[str, str]]:
-    """Apply NMPA cert veto gate and gamma-clipped IPS position debiasing."""
+    """Apply NMPA cert veto gate and gamma-clipped IPS position debiasing.
+
+    When `reserve_fixture_id` is set (degraded topology), only that single verified implant is
+    emitted: the degraded result is a provisional order, never a substitute for the full list.
+    When `pause` is set, no compliant choice may be emitted at all; vetoes are still recorded.
+    """
     vetoed_set = cert_epoch.vetoed_fixtures if cert_epoch else frozenset()
     decisions = cert_epoch.decisions if cert_epoch else {}
 
@@ -34,8 +41,13 @@ def filter_and_debias_implants(
             dec = decisions.get(item.fixture_id)
             severity_map[item.fixture_id] = dec.severity_code if dec else "NMPA_VETO"
             continue
+        if pause:
+            continue
         spec = catalog.get(item.fixture_id)
         if spec is None:
+            continue
+        if reserve_fixture_id is not None and item.fixture_id != reserve_fixture_id:
+            # Nothing outside the verified reserve may leak into a degraded purchase result.
             continue
         p_clip = max(spec.portal_propensity, policy.ips_propensity_floor)
         raw_mult = (1.0 / p_clip) ** policy.ips_gamma

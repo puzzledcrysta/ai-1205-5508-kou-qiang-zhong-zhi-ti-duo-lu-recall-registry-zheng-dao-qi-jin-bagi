@@ -145,6 +145,79 @@ def run_degraded_suite(ledger_path: str | None = None, audit_dir: str | None = N
             tmp.cleanup()
 
 
+def run_channel_shed_suite(ledger_path: str | None = None, audit_dir: str | None = None) -> dict[str, Any]:
+    """Drill: clinic history channel times out -> degraded single order, resume, and idempotent retry."""
+    engine, tmp = _open_engine(ledger_path, audit_dir)
+    try:
+        skus_doc = engine.load_sample_doc("implant_skus.json")
+        queries_doc = engine.load_sample_doc("clinic_queries.json")
+        certs_doc = engine.load_sample_doc("nmpa_certificates.json")
+
+        engine.load_implant_master(
+            raw_implants=skus_doc["implants"],
+            alias_equivalences=skus_doc["alias_equivalences"],
+            clinic_orders=skus_doc["clinic_orders"],
+        )
+        init = certs_doc["initial_cert_ledger"]
+        engine.publish_nmpa_certs("nmpa-channel-shed-init", init["certificates"], eval_ts=int(init["eval_ts"]))
+        queries = queries_doc["queries"]
+        eval_ts = int(init["eval_ts"])
+
+        # 1) clinic history only: natural timeout probe (forced down marks the same shed state).
+        engine.shed_channels.add("clinic_hist")
+        d1, dd1, a1 = engine.recall_for_clinic(queries[0], logged_ts=eval_ts + 10, use_cache=False)
+        d2, dd2, a2 = engine.recall_for_clinic(queries[1], logged_ts=eval_ts + 11, use_cache=False)
+        engine.shed_channels.discard("clinic_hist")
+
+        # 2) also lose the anatomical channel: no residual anatomy basis -> pause.
+        engine.shed_channels.update({"clinic_hist", "taper_spec"})
+        _, dp, ap = engine.recall_for_clinic(queries[0], logged_ts=eval_ts + 20, use_cache=False)
+        engine.shed_channels.clear()
+
+        # 3) channel recovers; re-running the same settlement must not double-count the audit.
+        _, dr, ar = engine.recall_for_clinic(queries[0], logged_ts=eval_ts + 30, use_cache=False)
+        _, dr2, ar2 = engine.recall_for_clinic(queries[0], logged_ts=eval_ts + 31, use_cache=False)
+
+        audit_rows = engine.fulfill_logger.list_audits()
+        return {
+            "task": "channel-shed",
+            "degraded_q1": {
+                "gate_status": dd1.gate_status,
+                "compliant": [c.fixture_id for c in dd1.compliant_choices],
+                "reserved": dd1.degraded_decision.get("reserved_candidate") if dd1.degraded_decision else None,
+                "missing_channels": list(a1.missing_channels),
+                "missing_basis": list(a1.missing_basis),
+                "complete_list_confidence": a1.complete_list_confidence,
+            },
+            "degraded_q2": {
+                "gate_status": dd2.gate_status,
+                "compliant": [c.fixture_id for c in dd2.compliant_choices],
+            },
+            "paused": {
+                "gate_status": dp.gate_status,
+                "compliant": [c.fixture_id for c in dp.compliant_choices],
+                "reason_code": ap.reason_code,
+                "missing_channels": list(ap.missing_channels),
+                "missing_basis": list(ap.missing_basis),
+            },
+            "recovered": {"gate_status": dr.gate_status, "degraded": ar.degraded},
+            "retry_audit_idempotent": ar.audit_ref == ar2.audit_ref,
+            "audit_count": len(audit_rows),
+            "audit_rows": [
+                {
+                    "gate_status": r["gate_status"],
+                    "degraded_status": r.get("degraded_status", ""),
+                    "missing_channels": r.get("missing_channels", []),
+                    "reason_code": r.get("reason_code", ""),
+                }
+                for r in audit_rows
+            ],
+        }
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
+
+
 def cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dental-implant-recall", description="Dental implant recall & NMPA veto CLI")
     parser.add_argument("--ledger", default=None)
@@ -153,6 +226,7 @@ def cli_main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("demo", help="Run full 3-channel implant recall, NMPA cert expiry veto, and audit demo")
     sub.add_parser("degraded", help="Run expired-all empty pool, constant-variance, and stale lock checks")
+    sub.add_parser("channel-shed", help="Run clinic history channel shed -> degraded/paused/resume drill")
 
     p_search = sub.add_parser("search-implants", help="Search compliant dental implants for a clinic")
     p_search.add_argument("--clinic", required=True)
@@ -173,6 +247,8 @@ def cli_main(argv: list[str] | None = None) -> int:
         out = run_demo_suite(args.ledger, args.audit_dir)
     elif args.subcommand == "degraded":
         out = run_degraded_suite(args.ledger, args.audit_dir)
+    elif args.subcommand == "channel-shed":
+        out = run_channel_shed_suite(args.ledger, args.audit_dir)
     elif args.subcommand == "search-implants":
         engine, tmp = _open_engine(args.ledger, args.audit_dir)
         try:

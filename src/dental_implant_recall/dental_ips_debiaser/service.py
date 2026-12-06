@@ -36,12 +36,23 @@ class DentalIpsDebiaserService:
         catalog: dict[str, ImplantSkuSpec],
         cert_epoch: CertEpochSnapshot | None,
         use_cache: bool = True,
+        degraded_decision: object | None = None,
     ) -> DebiasedImplantPool:
         cfg_hash = cert_epoch.config_hash if cert_epoch else merged_pool.config_hash
         epoch_num = cert_epoch.cert_epoch if cert_epoch else merged_pool.cert_epoch
         self._evict_if_cert_changed(cfg_hash)
 
-        key = f"{cfg_hash}:{clinic_id}:{merged_pool.query_id}"
+        decision = degraded_decision.to_dict() if hasattr(degraded_decision, "to_dict") else degraded_decision
+        reserve = None
+        pause = False
+        if isinstance(decision, dict):
+            state = decision.get("status")
+            pause = state == "PAUSED"
+            if state == "DEGRADED_SINGLE":
+                reserve = str(decision.get("reserved_candidate") or "") or None
+        status_tag = str(decision.get("status", "full")) if isinstance(decision, dict) else "full"
+
+        key = f"{cfg_hash}:{clinic_id}:{merged_pool.query_id}:{status_tag}:{reserve or '-'}"
         if use_cache and key in self._pool_memo:
             prev = self._pool_memo[key]
             return DebiasedImplantPool(
@@ -54,6 +65,7 @@ class DentalIpsDebiaserService:
                 compliant_choices=prev.compliant_choices,
                 vetoed_fixtures=prev.vetoed_fixtures,
                 veto_severities=prev.veto_severities,
+                degraded_decision=prev.degraded_decision,
             )
 
         choices, vetoed, severities = filter_and_debias_implants(
@@ -61,8 +73,15 @@ class DentalIpsDebiaserService:
             catalog=catalog,
             cert_epoch=cert_epoch,
             policy=self._policy,
+            reserve_fixture_id=reserve,
+            pause=pause,
         )
-        gate_status = "COMPLIANT_AVAILABLE" if choices else "NO_COMPLIANT_FIXTURES"
+        if pause:
+            gate_status = "PAUSED"
+        elif reserve is not None:
+            gate_status = "DEGRADED_SINGLE" if choices else "PAUSED"
+        else:
+            gate_status = "COMPLIANT_AVAILABLE" if choices else "NO_COMPLIANT_FIXTURES"
         pool = DebiasedImplantPool(
             query_id=merged_pool.query_id,
             clinic_id=clinic_id,
@@ -73,6 +92,7 @@ class DentalIpsDebiaserService:
             compliant_choices=tuple(choices),
             vetoed_fixtures=tuple(vetoed),
             veto_severities=severities,
+            degraded_decision=decision if isinstance(decision, dict) else None,
         )
         if use_cache:
             self._pool_memo[key] = pool

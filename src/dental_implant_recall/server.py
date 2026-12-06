@@ -69,17 +69,24 @@ class DentalApiDispatcher:
         }
 
     def _ep_recall(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        forced = body.get("shed_channels") or []
+        if body.get("force_clinic_hist_down", False):
+            forced = [*forced, "clinic_hist"]
         merged, deb, aud = self.engine.recall_for_clinic(
             query_doc=body,
             logged_ts=int(body.get("logged_ts", 1768000200)),
             top_k=int(body.get("top_k", 10)),
             use_cache=bool(body.get("use_cache", True)),
+            extra_shed_channels=frozenset(str(c) for c in forced),
         )
         return HTTPStatus.OK, {
             "cert_epoch": deb.cert_epoch,
             "config_hash": deb.config_hash,
             "gate_status": deb.gate_status,
             "from_cache": deb.from_cache,
+            "degraded": deb.is_degraded,
+            "paused": deb.is_paused,
+            "degraded_decision": deb.degraded_decision,
             "merged_count": len(merged.items),
             "compliant_choices": [c.to_dict() for c in deb.compliant_choices],
             "vetoed_fixtures": list(deb.vetoed_fixtures),

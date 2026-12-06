@@ -39,6 +39,19 @@ class DebiasedImplantPool:
     compliant_choices: tuple[CompliantImplantChoice, ...]
     vetoed_fixtures: tuple[str, ...]
     veto_severities: dict[str, str]
+    degraded_decision: dict[str, Any] | None = None
+
+    @property
+    def is_degraded(self) -> bool:
+        return self.gate_status == "DEGRADED_SINGLE" or (
+            self.degraded_decision is not None and self.degraded_decision.get("status") == "DEGRADED_SINGLE"
+        )
+
+    @property
+    def is_paused(self) -> bool:
+        return self.gate_status == "PAUSED" or (
+            self.degraded_decision is not None and self.degraded_decision.get("status") == "PAUSED"
+        )
 
 
 @dataclasses.dataclass(frozen=True)

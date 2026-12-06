@@ -59,9 +59,22 @@ class ImplantFulfillLogService:
                 cert_compliance_ok=audit.cert_compliance_ok,
                 logged_ts=audit.logged_ts,
                 audit_json_path=json_path,
+                degraded=audit.degraded,
+                degraded_status=audit.degraded_status,
+                missing_channels=audit.missing_channels,
+                missing_basis=audit.missing_basis,
+                primary_basis=audit.primary_basis,
+                reason_code=audit.reason_code,
+                complete_list_confidence=audit.complete_list_confidence,
+                reserved_candidate=audit.reserved_candidate,
             )
 
         if self._ledger is not None:
+            excluded_rows = [
+                {"fixture_id": e.fixture_id, "severity_code": e.severity_code, "cert_no": e.cert_no}
+                for e in audit.exclusions
+            ]
+            # INSERT OR REPLACE keyed on the settlement-derived audit_ref makes retries idempotent.
             self._ledger.write_exclusion_audit(
                 audit_ref=audit.audit_ref,
                 query_id=audit.query_id,
@@ -69,11 +82,17 @@ class ImplantFulfillLogService:
                 cert_epoch=audit.cert_epoch,
                 config_hash=audit.config_hash,
                 compliant_fixtures=list(audit.compliant_fixtures),
-                excluded_fixtures=[
-                    {"fixture_id": e.fixture_id, "severity_code": e.severity_code, "cert_no": e.cert_no}
-                    for e in audit.exclusions
-                ],
+                excluded_fixtures=excluded_rows,
                 logged_ts=audit.logged_ts,
+                gate_status=audit.gate_status,
+                degraded=audit.degraded,
+                degraded_status=audit.degraded_status,
+                missing_channels=list(audit.missing_channels),
+                missing_basis=list(audit.missing_basis),
+                primary_basis=audit.primary_basis,
+                reason_code=audit.reason_code,
+                complete_list_confidence=audit.complete_list_confidence,
+                reserved_candidate=audit.reserved_candidate,
             )
         return audit
 

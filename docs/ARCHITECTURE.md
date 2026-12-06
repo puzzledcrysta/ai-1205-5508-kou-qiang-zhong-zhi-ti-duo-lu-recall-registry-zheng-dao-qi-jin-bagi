@@ -15,6 +15,7 @@
 | 多路融合器 (`implant_rrf_merger`) | 中心化方差标准化、RRF 异构融合、最大值平移稳定 Softmax 与哈希缓存失效 | `src/dental_implant_recall/implant_rrf_merger/contracts.py` `src/dental_implant_recall/implant_rrf_merger/rrf_calibrator.py` `src/dental_implant_recall/implant_rrf_merger/service.py` | `tests/test_implant_rrf_merger.py` |
 | 采购位置纠偏 (`dental_ips_debiaser`) | 执行 NMPA 禁售剔除、Gamma 截断 IPS 曝光纠偏、空池安全指标评估与哈希缓存失效 | `src/dental_implant_recall/dental_ips_debiaser/contracts.py` `src/dental_implant_recall/dental_ips_debiaser/position_debiaser.py` `src/dental_implant_recall/dental_ips_debiaser/service.py` | `tests/test_dental_ips_debiaser.py` |
 | 合规履约台账 (`implant_fulfill_log`) | 校验可采与剔除划分守恒及零过期证照泄露，落盘 WAL 与原子 JSON 审计记录 | `src/dental_implant_recall/implant_fulfill_log/contracts.py` `src/dental_implant_recall/implant_fulfill_log/exclusion_auditor.py` `src/dental_implant_recall/implant_fulfill_log/service.py` | `tests/test_implant_fulfill_log.py` |
+| 缺路降级闸门 (`degrade_gate`) | 通道缺路时按剩余候选解剖匹配与可采证照裁定降级单或暂停，并输出缺路依据 | `src/dental_implant_recall/degrade_gate/contracts.py` `src/dental_implant_recall/degrade_gate/evaluator.py` | `tests/test_degrade_gate.py` |
 
 ## 关键工程约束与不变量
 
@@ -28,3 +29,4 @@
 | INV-06 | M6：注册证全部过期导致合规可采列表为空时 NDCG/MRR/F1 除零报错：显式统计 `empty_compliant_count` 并返回 `NO_COMPLIANT_FIXTURES` 安全状态 | `src/dental_implant_recall/dental_ips_debiaser/position_debiaser.py:79` | `tests/test_dental_ips_debiaser.py::TestDentalIpsDebiaser::test_empty_compliant_pool_safe_metrics` |
 | INV-07 | M5 / M6：词法/几何/历史分数尺度悬殊直接相加失真，且采购门户首屏高曝光老品牌压制深坑位高临床评分新品：采用 RRF + 中心化 Z-Score 融合（放大千倍不变）与 Gamma 截断 IPS 位置纠偏 | `src/dental_implant_recall/dental_ips_debiaser/position_debiaser.py:17` | `tests/test_dental_ips_debiaser.py::TestDentalIpsDebiaser::test_ips_debiasing_elevates_high_clinical_tail_implant` |
 | INV-08 | M5 / M6：注册证效期台账升版或批件吊销后，下游融合器与纠偏器仍命中旧版缓存：检测 `config_hash` 变更后自动清空上游融合及下游纠偏缓存并重新裁决 | `src/dental_implant_recall/implant_rrf_merger/service.py:26` | `tests/test_implant_rrf_merger.py::TestImplantRrfMerger::test_cert_epoch_config_hash_invalidates_merge_cache` |
+| INV-09 | M3 / M7：诊所历史偏好通道超时缺路时把降级单冒充完整清单、或在恢复重试时重复累计审计：按剩余候选解剖匹配+可采证照出单件降级单或暂停，审计逐项写明缺路依据，`audit_ref` 由结算内容派生并幂等落盘 | `src/dental_implant_recall/degrade_gate/evaluator.py:70` | `tests/test_degrade_gate.py::TestChannelShedPipeline::test_paused_topology_emits_no_choices_and_resume_is_idempotent` |

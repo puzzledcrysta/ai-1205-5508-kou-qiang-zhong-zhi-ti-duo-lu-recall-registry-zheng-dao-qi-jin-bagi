@@ -34,6 +34,22 @@ class SpecCanonicalizationError(DentalRecallError):
     """Raised when implant spec alias graph has invalid parameters."""
 
 
+class ChannelTimeout(DentalRecallError):
+    """Raised when a recall channel exceeds its latency budget and must be shed."""
+
+    def __init__(
+        self,
+        channel: str,
+        summary: str,
+        elapsed_ms: float = 0.0,
+        budget_ms: float = 0.0,
+    ) -> None:
+        super().__init__("CHANNEL_TIMEOUT", summary)
+        self.channel = channel
+        self.elapsed_ms = elapsed_ms
+        self.budget_ms = budget_ms
+
+
 @dataclasses.dataclass(frozen=True)
 class DentalPolicySettings:
     catalog_policy_id: str
@@ -44,6 +60,10 @@ class DentalPolicySettings:
     variance_eps: float
     softmax_temperature: float
     veto_severity_order: tuple[str, ...]
+    clinic_hist_timeout_ms: int = 250
+    degraded_min_geometry_score: float = 0.55
+    degraded_require_bone_compatible: bool = True
+    degraded_require_connection_family: bool = True
 
 
 def load_dental_policy(policy_file: str | Path | None = None) -> DentalPolicySettings:
@@ -51,6 +71,7 @@ def load_dental_policy(policy_file: str | Path | None = None) -> DentalPolicySet
     if target is None:
         target = Path(__file__).resolve().parents[3] / "configs" / "implant_catalog_policy.json"
     raw = json.loads(Path(target).read_text(encoding="utf-8"))
+    degraded = raw.get("degraded_gate", {}) if isinstance(raw.get("degraded_gate"), dict) else {}
     return DentalPolicySettings(
         catalog_policy_id=str(raw["catalog_policy_id"]),
         rrf_smooth_k=int(raw["rrf_smooth_k"]),
@@ -60,6 +81,10 @@ def load_dental_policy(policy_file: str | Path | None = None) -> DentalPolicySet
         variance_eps=float(raw["variance_eps"]),
         softmax_temperature=float(raw["softmax_temperature"]),
         veto_severity_order=tuple(str(s) for s in raw["veto_severity_order"]),
+        clinic_hist_timeout_ms=int(degraded.get("clinic_hist_timeout_ms", 250)),
+        degraded_min_geometry_score=float(degraded.get("min_geometry_score", 0.55)),
+        degraded_require_bone_compatible=bool(degraded.get("require_bone_compatible", True)),
+        degraded_require_connection_family=bool(degraded.get("require_connection_family", True)),
     )
 
 
@@ -149,12 +174,38 @@ class ImplantLedgerDB:
                     clinic_id TEXT NOT NULL,
                     cert_epoch INTEGER NOT NULL,
                     config_hash TEXT NOT NULL,
+                    gate_status TEXT NOT NULL DEFAULT '',
                     compliant_fixtures_json TEXT NOT NULL,
                     excluded_fixtures_json TEXT NOT NULL,
-                    logged_ts INTEGER NOT NULL
+                    logged_ts INTEGER NOT NULL,
+                    degraded INTEGER NOT NULL DEFAULT 0,
+                    degraded_status TEXT NOT NULL DEFAULT '',
+                    missing_channels_json TEXT NOT NULL DEFAULT '[]',
+                    missing_basis_json TEXT NOT NULL DEFAULT '[]',
+                    primary_basis TEXT NOT NULL DEFAULT '',
+                    reason_code TEXT NOT NULL DEFAULT '',
+                    complete_list_confidence INTEGER NOT NULL DEFAULT 1,
+                    reserved_candidate TEXT
                 );
                 """
             )
+            existing = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(veto_exclusions)").fetchall()
+            }
+            for name, ddl in (
+                ("gate_status", "TEXT NOT NULL DEFAULT ''"),
+                ("degraded", "INTEGER NOT NULL DEFAULT 0"),
+                ("degraded_status", "TEXT NOT NULL DEFAULT ''"),
+                ("missing_channels_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("missing_basis_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("primary_basis", "TEXT NOT NULL DEFAULT ''"),
+                ("reason_code", "TEXT NOT NULL DEFAULT ''"),
+                ("complete_list_confidence", "INTEGER NOT NULL DEFAULT 1"),
+                ("reserved_candidate", "TEXT"),
+            ):
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE veto_exclusions ADD COLUMN {name} {ddl}")
         finally:
             conn.close()
 
@@ -190,21 +241,40 @@ class ImplantLedgerDB:
         compliant_fixtures: list[str],
         excluded_fixtures: list[dict[str, str]],
         logged_ts: int,
+        gate_status: str = "",
+        degraded: bool = False,
+        degraded_status: str = "",
+        missing_channels: list[str] | None = None,
+        missing_basis: list[str] | None = None,
+        primary_basis: str = "",
+        reason_code: str = "",
+        complete_list_confidence: bool = True,
+        reserved_candidate: str | None = None,
     ) -> None:
         with self.atomic_ledger_tx(write_lock=True) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO veto_exclusions "
-                "(audit_ref, query_id, clinic_id, cert_epoch, config_hash, compliant_fixtures_json, excluded_fixtures_json, logged_ts) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(audit_ref, query_id, clinic_id, cert_epoch, config_hash, gate_status, compliant_fixtures_json, excluded_fixtures_json, logged_ts, "
+                "degraded, degraded_status, missing_channels_json, missing_basis_json, primary_basis, reason_code, complete_list_confidence, reserved_candidate) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     audit_ref,
                     query_id,
                     clinic_id,
                     cert_epoch,
                     config_hash,
+                    gate_status,
                     json.dumps(compliant_fixtures, ensure_ascii=False),
                     json.dumps(excluded_fixtures, ensure_ascii=False),
                     logged_ts,
+                    1 if degraded else 0,
+                    degraded_status,
+                    json.dumps(missing_channels or [], ensure_ascii=False),
+                    json.dumps(missing_basis or [], ensure_ascii=False),
+                    primary_basis,
+                    reason_code,
+                    1 if complete_list_confidence else 0,
+                    reserved_candidate,
                 ),
             )
 
@@ -213,4 +283,12 @@ class ImplantLedgerDB:
             rows = conn.execute(
                 "SELECT * FROM veto_exclusions ORDER BY logged_ts ASC, audit_ref ASC"
             ).fetchall()
-            return [dict(r) for r in rows]
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                rec = dict(row)
+                rec["degraded"] = bool(rec.get("degraded"))
+                rec["complete_list_confidence"] = bool(rec.get("complete_list_confidence", 1))
+                rec["missing_channels"] = json.loads(rec.pop("missing_channels_json", "[]") or "[]")
+                rec["missing_basis"] = json.loads(rec.pop("missing_basis_json", "[]") or "[]")
+                out.append(rec)
+            return out

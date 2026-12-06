@@ -24,10 +24,18 @@ def verify_fulfillment_compliance(
     pre_ids = {item.fixture_id for item in merged_pool.items}
     compliant_ids = [c.fixture_id for c in debiased_pool.compliant_choices]
     vetoed_ids = list(debiased_pool.vetoed_fixtures)
+    decision = debiased_pool.degraded_decision or {}
+    status = str(decision.get("status", "")) if decision else ""
+    degraded = status in ("DEGRADED_SINGLE", "PAUSED")
 
-    disjoint = len(set(compliant_ids) & set(vetoed_ids)) == 0
-    complete = (set(compliant_ids) | set(vetoed_ids)) == pre_ids
-    partition_conserved = disjoint and complete
+    if degraded:
+        # A degraded topology only screens the residual one-to-two channels, so pre-gate totals and
+        # partition conservation are not provable for the full catalog; audit must say so.
+        partition_conserved = False
+    else:
+        disjoint = len(set(compliant_ids) & set(vetoed_ids)) == 0
+        complete = (set(compliant_ids) | set(vetoed_ids)) == pre_ids
+        partition_conserved = disjoint and complete
 
     banned_set = cert_epoch.vetoed_fixtures if cert_epoch else frozenset()
     no_expired_leaked = len(set(compliant_ids) & set(banned_set)) == 0
@@ -41,15 +49,20 @@ def verify_fulfillment_compliance(
         sev = debiased_pool.veto_severities.get(fid, "NMPA_VETO")
         exclusions.append(FulfillExclusionEntry(fixture_id=fid, severity_code=sev, cert_no=cno))
 
-    ref_hash = sha256_canonical(
-        {
-            "query_id": debiased_pool.query_id,
-            "clinic_id": debiased_pool.clinic_id,
-            "cert_epoch": debiased_pool.cert_epoch,
-            "config_hash": debiased_pool.config_hash,
-            "logged_ts": logged_ts,
-        }
-    )[:12]
+    settle_key = {
+        "query_id": debiased_pool.query_id,
+        "clinic_id": debiased_pool.clinic_id,
+        "cert_epoch": debiased_pool.cert_epoch,
+        "config_hash": debiased_pool.config_hash,
+        "gate_status": debiased_pool.gate_status,
+        "compliant_fixtures": compliant_ids,
+        "excluded_fixtures": [e.fixture_id for e in exclusions],
+        "degraded": degraded,
+        "missing_channels": list(decision.get("missing_channels", ())) if degraded else [],
+        "reason_code": str(decision.get("reason_code", "")) if degraded else "",
+    }
+    # Deliberately excludes logged_ts: a retry of the same settlement must resolve to the same audit.
+    ref_hash = sha256_canonical(settle_key)[:12]
     return ImplantFulfillAudit(
         audit_ref=f"DENT-AUD-{ref_hash}",
         query_id=debiased_pool.query_id,
@@ -64,4 +77,12 @@ def verify_fulfillment_compliance(
         cert_compliance_ok=cert_compliance_ok,
         logged_ts=logged_ts,
         audit_json_path=audit_json_path,
+        degraded=degraded,
+        degraded_status=status if degraded else "",
+        missing_channels=tuple(decision.get("missing_channels", ())) if degraded else (),
+        missing_basis=tuple(decision.get("missing_basis", ())) if degraded else (),
+        primary_basis=str(decision.get("primary_basis", "")) if degraded else "",
+        reason_code=str(decision.get("reason_code", "")) if degraded else "",
+        complete_list_confidence=bool(decision.get("complete_list_confidence", not degraded)),
+        reserved_candidate=decision.get("reserved_candidate") if degraded else None,
     )

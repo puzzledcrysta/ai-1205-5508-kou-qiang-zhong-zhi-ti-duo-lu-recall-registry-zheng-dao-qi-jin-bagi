@@ -18,6 +18,9 @@ PYTHONPATH=src python3 -m dental_implant_recall.cli demo
 # 运行全证过期空池、常量零方差与陈旧乐观锁退化演示
 PYTHONPATH=src python3 -m dental_implant_recall.cli degraded
 
+# 运行诊所历史偏好通道超时缺路的降级单/暂停/恢复演练
+PYTHONPATH=src python3 -m dental_implant_recall.cli channel-shed
+
 # 启动 HTTP JSON 服务
 PYTHONPATH=src python3 -m dental_implant_recall.server --address 127.0.0.1 --port 18508
 
@@ -30,6 +33,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 - `GET /healthz`：检查服务与当前 `cert_head_state` 世代指针
 - `GET /routes`：导出已注册 HTTP 路由说明
 - `POST /dental/v1/recall`：执行三路召回、NMPA 合规门禁剔除、IPS 纠偏与留痕
+  - 缺失任一通道时返回 `gate_status=DEGRADED_SINGLE`（降级单）或 `PAUSED`（暂停），并附 `degraded_decision` 与审计 `missing_basis`
+  - 请求体可选 `force_clinic_hist_down=true` 演练诊所历史偏好通道缺路
 - `POST /dental/v1/certs/publish`：乐观锁发布 NMPA 注册证效期台账世代
 - `POST /dental/v1/certs/revoke`：紧急吊销或过期特定种植体批件
 - `POST /dental/v1/aliases/normalize`：规格尺寸与中英文品牌别名归一

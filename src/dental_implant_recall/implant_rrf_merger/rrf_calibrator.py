@@ -10,6 +10,15 @@ from dental_implant_recall.fixture_lex_channel.contracts import LexicalRecallHit
 from dental_implant_recall.implant_rrf_merger.contracts import MergedImplantScore
 from dental_implant_recall.taper_spec_channel.contracts import TaperSpecHit
 
+ALL_CHANNELS: tuple[str, ...] = ("fixture_lex", "taper_spec", "clinic_hist")
+
+
+def channel_signature(active_channels: tuple[str, ...] | None) -> str:
+    """Stable signature of the channels that actually contributed to a merge."""
+    if active_channels is None or set(active_channels) >= set(ALL_CHANNELS):
+        return "full"
+    return "+".join(sorted(active_channels)) or "none"
+
 
 def centered_zscore(samples: list[float], eps: float = 1e-8) -> list[float]:
     """Two-pass centered mean/variance standardization avoiding cancellation & 0/0."""
@@ -42,8 +51,14 @@ def merge_implant_channels(
     taper_hits: list[TaperSpecHit],
     hist_hits: list[ClinicHistoryHit],
     policy: DentalPolicySettings,
+    active_channels: tuple[str, ...] | None = None,
 ) -> list[MergedImplantScore]:
-    """Fuse 3 heterogeneous implant recall channels via RRF + centered z-score."""
+    """Fuse 3 heterogeneous implant recall channels via RRF + centered z-score.
+
+    `active_channels` restricts the merge to channels that actually returned a healthy response;
+    blend weights are renormalized over the survivors so a shed channel cannot silently dilute
+    (or smuggle in) the residual ranking.
+    """
     all_ids = sorted(
         {h.fixture_id for h in lex_hits}
         | {h.fixture_id for h in taper_hits}
@@ -69,9 +84,15 @@ def merge_implant_channels(
         eps=policy.variance_eps,
     )
 
-    w_lex = float(policy.channel_blend.get("fixture_lex", 0.35))
-    w_tap = float(policy.channel_blend.get("taper_spec", 0.35))
-    w_his = float(policy.channel_blend.get("clinic_hist", 0.30))
+    active = set(ALL_CHANNELS) if active_channels is None else set(active_channels)
+    w_lex = float(policy.channel_blend.get("fixture_lex", 0.35)) if "fixture_lex" in active else 0.0
+    w_tap = float(policy.channel_blend.get("taper_spec", 0.35)) if "taper_spec" in active else 0.0
+    w_his = float(policy.channel_blend.get("clinic_hist", 0.30)) if "clinic_hist" in active else 0.0
+    active_total = w_lex + w_tap + w_his
+    if active_total > 0.0:
+        # Renormalize survivors to 1.0 so RRF magnitudes stay comparable across topologies.
+        w_lex, w_tap, w_his = w_lex / active_total, w_tap / active_total, w_his / active_total
+    z_lex, z_tap, z_his = w_lex, w_tap, w_his
     k_smooth = max(1, policy.rrf_smooth_k)
 
     merged_rows: list[tuple[str, float, float, float, dict[str, int]]] = []
@@ -91,7 +112,7 @@ def merge_implant_channels(
             src_ranks["clinic_hist"] = r
             rrf_val += w_his / (k_smooth + r)
 
-        z_sum = w_lex * lex_z[idx] + w_tap * tap_z[idx] + w_his * his_z[idx]
+        z_sum = z_lex * lex_z[idx] + z_tap * tap_z[idx] + z_his * his_z[idx]
         logit = 120.0 * rrf_val + 0.20 * math.tanh(z_sum)
         merged_rows.append((fid, round(rrf_val, 8), round(z_sum, 8), round(logit, 8), src_ranks))
 

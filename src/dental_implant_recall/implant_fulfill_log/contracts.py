@@ -28,6 +28,14 @@ class ImplantFulfillAudit:
     cert_compliance_ok: bool
     logged_ts: int
     audit_json_path: str | None = None
+    degraded: bool = False
+    degraded_status: str = ""
+    missing_channels: tuple[str, ...] = ()
+    missing_basis: tuple[str, ...] = ()
+    primary_basis: str = ""
+    reason_code: str = ""
+    complete_list_confidence: bool = True
+    reserved_candidate: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,4 +55,12 @@ class ImplantFulfillAudit:
             "cert_compliance_ok": self.cert_compliance_ok,
             "logged_ts": self.logged_ts,
             "audit_json_path": self.audit_json_path,
+            "degraded": self.degraded,
+            "degraded_status": self.degraded_status,
+            "missing_channels": list(self.missing_channels),
+            "missing_basis": list(self.missing_basis),
+            "primary_basis": self.primary_basis,
+            "reason_code": self.reason_code,
+            "complete_list_confidence": self.complete_list_confidence,
+            "reserved_candidate": self.reserved_candidate,
         }

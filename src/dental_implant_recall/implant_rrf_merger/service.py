@@ -8,6 +8,7 @@ from dental_implant_recall.fixture_lex_channel.contracts import LexicalRecallHit
 from dental_implant_recall.implant_rrf_merger.contracts import MergedImplantPool
 from dental_implant_recall.implant_rrf_merger.rrf_calibrator import (
     centered_zscore,
+    channel_signature,
     merge_implant_channels,
     shifted_softmax,
 )
@@ -36,12 +37,15 @@ class ImplantRrfMergerService:
         hist_hits: list[ClinicHistoryHit],
         cert_epoch: CertEpochSnapshot | None = None,
         use_cache: bool = True,
+        active_channels: tuple[str, ...] | None = None,
     ) -> MergedImplantPool:
         epoch_id = cert_epoch.cert_epoch if cert_epoch else 0
         cfg_hash = cert_epoch.config_hash if cert_epoch else "no-cert-gate"
         self._invalidate_stale_epoch(cfg_hash)
 
-        cache_key = f"{cfg_hash}:{query_id}"
+        # A degraded topology must not reuse a full-topology pool: fold channel health into the key.
+        key_sig = channel_signature(active_channels)
+        cache_key = f"{cfg_hash}:{query_id}:{key_sig}"
         if use_cache and cache_key in self._merge_cache:
             cached = self._merge_cache[cache_key]
             return MergedImplantPool(
@@ -57,6 +61,7 @@ class ImplantRrfMergerService:
             taper_hits=taper_hits,
             hist_hits=hist_hits,
             policy=self._policy,
+            active_channels=active_channels,
         )
         pool = MergedImplantPool(
             query_id=query_id,

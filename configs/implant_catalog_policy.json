@@ -15,5 +15,11 @@
     "CERT_EXPIRED",
     "SCOPE_MISMATCH",
     "COLD_STORAGE_HOLD"
-  ]
+  ],
+  "degraded_gate": {
+    "clinic_hist_timeout_ms": 250,
+    "min_geometry_score": 0.55,
+    "require_bone_compatible": true,
+    "require_connection_family": true
+  }
 }

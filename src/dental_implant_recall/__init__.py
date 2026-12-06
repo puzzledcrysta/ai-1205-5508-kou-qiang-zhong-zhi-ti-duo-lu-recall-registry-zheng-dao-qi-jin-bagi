@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
 from dental_implant_recall.clinic_hist_channel import ClinicHistChannelService
-from dental_implant_recall.core import DentalPolicySettings, ImplantLedgerDB, load_dental_policy
+from dental_implant_recall.core import (
+    ChannelTimeout,
+    DentalPolicySettings,
+    ImplantLedgerDB,
+    load_dental_policy,
+)
+from dental_implant_recall.degrade_gate import (
+    ChannelHealth,
+    DegradedGateDecision,
+    evaluate_degraded_gate,
+)
 from dental_implant_recall.dental_ips_debiaser import (
     DebiasedImplantPool,
     DentalIpsDebiaserService,
@@ -33,13 +44,15 @@ class DentalImplantProcurementEngine:
         self.ledger = ImplantLedgerDB(ledger_path)
         self.lex_channel = FixtureLexChannelService()
         self.taper_channel = TaperSpecChannelService()
-        self.hist_channel = ClinicHistChannelService()
+        self.hist_channel = ClinicHistChannelService(timeout_ms=self.policy.clinic_hist_timeout_ms)
         self.cert_gate = RegCertVetoGateService(ledger=self.ledger, policy=self.policy)
         self.rrf_merger = ImplantRrfMergerService(policy=self.policy)
         self.ips_debiaser = DentalIpsDebiaserService(policy=self.policy)
         self.fulfill_logger = ImplantFulfillLogService(ledger=self.ledger, audit_dir=audit_dir)
         self.implant_catalog: dict[str, ImplantSkuSpec] = {}
         self.active_cert_epoch: CertEpochSnapshot | None = None
+        # Channels forcibly shed for every query; used by demos, ops drills and fault injection.
+        self.shed_channels: set[str] = set()
 
     def load_implant_master(
         self,
@@ -80,6 +93,7 @@ class DentalImplantProcurementEngine:
         logged_ts: int,
         top_k: int = 10,
         use_cache: bool = True,
+        extra_shed_channels: frozenset[str] | set[str] | None = None,
     ) -> tuple[MergedImplantPool, DebiasedImplantPool, ImplantFulfillAudit]:
         qid = str(query_doc["query_id"])
         cid = str(query_doc["clinic_id"])
@@ -90,10 +104,26 @@ class DentalImplantProcurementEngine:
             bone_density=str(query_doc["bone_density"]),
             preferred_connection=str(query_doc["preferred_connection"]),
         )
-        lex_hits = self.lex_channel.recall(search_text, top_k=top_k)
-        tap_hits = self.taper_channel.recall(spec, top_k=top_k)
-        his_hits = self.hist_channel.recall(cid, top_k=top_k)
+        # Request-scoped sheds stay immutable, so concurrent HTTP drills cannot race engine state.
+        shed = set(self.shed_channels) | set(extra_shed_channels or ())
+        lex_hits, tap_hits, his_hits, health = self._recall_channels(cid, search_text, spec, top_k, shed)
+        missing = tuple(h for h in health if not h.available)
 
+        degraded_decision: DegradedGateDecision | None = None
+        if missing:
+            degraded_decision = evaluate_degraded_gate(
+                channel_health=health,
+                taper_hits=tap_hits,
+                query_spec=spec,
+                catalog=self.implant_catalog,
+                cert_epoch=self.active_cert_epoch,
+                policy=self.policy,
+            )
+            if degraded_decision is not None and degraded_decision.status == "PAUSED":
+                # A paused settlement still needs an audit trail, but carries no purchasable order.
+                tap_hits = []
+
+        active_channels = tuple(h.channel for h in health if h.available)
         merged = self.rrf_merger.merge(
             query_id=qid,
             lex_hits=lex_hits,
@@ -101,6 +131,7 @@ class DentalImplantProcurementEngine:
             hist_hits=his_hits,
             cert_epoch=self.active_cert_epoch,
             use_cache=use_cache,
+            active_channels=active_channels,
         )
         debiased = self.ips_debiaser.debias_and_gate(
             clinic_id=cid,
@@ -108,6 +139,7 @@ class DentalImplantProcurementEngine:
             catalog=self.implant_catalog,
             cert_epoch=self.active_cert_epoch,
             use_cache=use_cache,
+            degraded_decision=degraded_decision,
         )
         audit = self.fulfill_logger.record_audit(
             merged_pool=merged,
@@ -117,6 +149,62 @@ class DentalImplantProcurementEngine:
             logged_ts=logged_ts,
         )
         return merged, debiased, audit
+
+    def _recall_channels(
+        self,
+        clinic_id: str,
+        search_text: str,
+        spec: TaperQuerySpec,
+        top_k: int,
+        shed: set[str] | frozenset[str],
+    ) -> tuple[
+        list,
+        list,
+        list,
+        tuple[ChannelHealth, ...],
+    ]:
+        """Run the three recall channels, shedding any that is forced down or times out."""
+        budget_ms = float(self.policy.clinic_hist_timeout_ms)
+        lex_hits: list = []
+        tap_hits: list = []
+        his_hits: list = []
+        health: list[ChannelHealth] = []
+
+        if "fixture_lex" not in shed:
+            started = time.monotonic()
+            lex_hits = self.lex_channel.recall(search_text, top_k=top_k)
+            health.append(ChannelHealth("fixture_lex", True, round((time.monotonic() - started) * 1000.0, 3), 0.0))
+        else:
+            health.append(ChannelHealth("fixture_lex", False, 0.0, 0.0, "CHANNEL_FORCED_DOWN"))
+
+        if "taper_spec" not in shed:
+            started = time.monotonic()
+            tap_hits = self.taper_channel.recall(spec, top_k=top_k)
+            health.append(ChannelHealth("taper_spec", True, round((time.monotonic() - started) * 1000.0, 3), 0.0))
+        else:
+            health.append(ChannelHealth("taper_spec", False, 0.0, 0.0, "CHANNEL_FORCED_DOWN"))
+
+        if "clinic_hist" in shed:
+            health.append(ChannelHealth("clinic_hist", False, 0.0, budget_ms, "CHANNEL_FORCED_DOWN"))
+        else:
+            started = time.monotonic()
+            try:
+                his_hits = self.hist_channel.recall(clinic_id, top_k=top_k)
+            except ChannelTimeout as exc:
+                elapsed = (time.monotonic() - started) * 1000.0
+                health.append(
+                    ChannelHealth(
+                        "clinic_hist",
+                        False,
+                        max(exc.elapsed_ms, round(elapsed, 3)),
+                        exc.budget_ms or budget_ms,
+                        exc.err_tag,
+                    )
+                )
+            else:
+                health.append(ChannelHealth("clinic_hist", True, round((time.monotonic() - started) * 1000.0, 3), budget_ms))
+
+        return lex_hits, tap_hits, his_hits, tuple(health)
 
     def evaluate_clinic_queries(
         self,

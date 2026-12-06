@@ -2,6 +2,7 @@
 
 from .cert_ledger_db import (
     CertVersionConflict,
+    ChannelTimeout,
     ComplianceGateFailure,
     DentalPolicySettings,
     DentalRecallError,
@@ -15,6 +16,7 @@ from .cert_ledger_db import (
 __all__ = [
     "DentalRecallError",
     "CertVersionConflict",
+    "ChannelTimeout",
     "ComplianceGateFailure",
     "SpecCanonicalizationError",
     "DentalPolicySettings",

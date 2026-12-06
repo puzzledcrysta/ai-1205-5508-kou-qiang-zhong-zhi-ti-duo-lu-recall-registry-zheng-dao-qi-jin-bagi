@@ -21,6 +21,7 @@
 | 多路融合器 (`implant_rrf_merger`) | 中心化方差标准化、RRF 异构融合、最大值平移稳定 Softmax 与哈希缓存失效 | 模块门面 `service.py` | `src/dental_implant_recall/implant_rrf_merger/contracts.py` `src/dental_implant_recall/implant_rrf_merger/rrf_calibrator.py` `src/dental_implant_recall/implant_rrf_merger/service.py` | `tests/test_implant_rrf_merger.py` |
 | 采购位置纠偏 (`dental_ips_debiaser`) | 执行 NMPA 禁售剔除、Gamma 截断 IPS 曝光纠偏、空池安全指标评估与哈希缓存失效 | 模块门面 `service.py` | `src/dental_implant_recall/dental_ips_debiaser/contracts.py` `src/dental_implant_recall/dental_ips_debiaser/position_debiaser.py` `src/dental_implant_recall/dental_ips_debiaser/service.py` | `tests/test_dental_ips_debiaser.py` |
 | 合规履约台账 (`implant_fulfill_log`) | 校验可采与剔除划分守恒及零过期证照泄露，落盘 WAL 与原子 JSON 审计记录 | 模块门面 `service.py` | `src/dental_implant_recall/implant_fulfill_log/contracts.py` `src/dental_implant_recall/implant_fulfill_log/exclusion_auditor.py` `src/dental_implant_recall/implant_fulfill_log/service.py` | `tests/test_implant_fulfill_log.py` |
+| 缺路降级闸门 (`degrade_gate`) | 通道缺路时按剩余候选解剖匹配与可采证照裁定降级单或暂停，并输出缺路依据 | 纯函数 `evaluate_degraded_gate` | `src/dental_implant_recall/degrade_gate/contracts.py` `src/dental_implant_recall/degrade_gate/evaluator.py` | `tests/test_degrade_gate.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,6 +37,7 @@
 | 空集与零正样本安全评测 (M6) | 注册证全部过期导致合规可采列表为空时 NDCG/MRR/F1 除零报错；常见误区：未判空直接按列表长度或命中数计算指标 | 显式统计 `empty_compliant_count` 并返回 `NO_COMPLIANT_FIXTURES` 安全状态 | `src/dental_implant_recall/dental_ips_debiaser/position_debiaser.py:79` | `tests/test_dental_ips_debiaser.py::TestDentalIpsDebiaser::test_empty_compliant_pool_safe_metrics` |
 | 多路异构分数融合与位置纠偏 (M5 / M6) | 词法/几何/历史分数尺度悬殊直接相加失真，且采购门户首屏高曝光老品牌压制深坑位高临床评分新品；常见误区：直接累加原始分且忽略门户坑位曝光倾向偏差 | 采用 RRF + 中心化 Z-Score 融合（放大千倍不变）与 Gamma 截断 IPS 位置纠偏 | `src/dental_implant_recall/dental_ips_debiaser/position_debiaser.py:17` | `tests/test_dental_ips_debiaser.py::TestDentalIpsDebiaser::test_ips_debiasing_elevates_high_clinical_tail_implant` |
 | 版本与参数变更缓存自动失效 (M5 / M6) | 注册证效期台账升版或批件吊销后，下游融合器与纠偏器仍命中旧版缓存；常见误区：缓存键未绑定台账 `config_hash` 导致过期器械漏过门禁 | 检测 `config_hash` 变更后自动清空上游融合及下游纠偏缓存并重新裁决 | `src/dental_implant_recall/implant_rrf_merger/service.py:26` | `tests/test_implant_rrf_merger.py::TestImplantRrfMerger::test_cert_epoch_config_hash_invalidates_merge_cache` |
+| 通道缺路降级与暂停 (M3 / M7) | 诊所历史偏好通道超时后，两路续跑可保手术排期却漏掉窄径惯用款，全量暂停又让已有安全替代断档；常见误区：把降级单当完整清单返回、或在重试时重复累计同一审计 | 按剩余候选解剖匹配+可采证照出单件降级单或暂停，审计逐项写明缺路依据，`audit_ref` 由结算内容派生并幂等落盘 | `src/dental_implant_recall/degrade_gate/evaluator.py:70` | `tests/test_degrade_gate.py::TestChannelShedPipeline::test_retry_of_same_shed_settlement_does_not_duplicate_audit` |
 
 ## 4. 核心不变式与一致性约束
 
